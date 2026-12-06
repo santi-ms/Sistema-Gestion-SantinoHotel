@@ -314,9 +314,11 @@ class Habitacion(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     numero: int
     tipo: str
-    precio: Optional[float] = None  # Precio actual (puede ser calculado dinámicamente)
-    precio_minimo: Optional[float] = None  # Precio mínimo del rango
-    precio_maximo: Optional[float] = None  # Precio máximo del rango
+    precio: Optional[float] = None  # Precio fijo; rige cuando el modo es "fijo"
+    precio_minimo: Optional[float] = None  # Piso del rango; rige cuando el modo es "dinamico"
+    precio_maximo: Optional[float] = None  # Techo del rango, con el hotel lleno
+    # Lo que se le descuenta por noche a quien paga por transferencia.
+    descuento_transferencia: Optional[float] = None
     capacidad: Optional[int] = 2
     descripcion: Optional[str] = None
 
@@ -339,6 +341,9 @@ class Reserva(SQLModel, table=True):
     nombre_huesped: Optional[str] = None
     origen: Optional[str] = None  # "whatsapp", "web", "gestion", etc.
     estado: str = "activa"  # "activa", "completada", "cancelada"
+    # Se cobra un extra por mascota desde siempre, pero el dato se tiraba: la
+    # reserva llegaba sin ninguna señal de que venía un perro.
+    mascota: bool = False
 
 class Pedido(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -374,6 +379,18 @@ class GastoAdicional(SQLModel, table=True):
     categoria: Optional[str] = Field(default=CATEGORIA_GASTO_POR_DEFECTO, index=True)
     forma_pago: Optional[str] = None
     fecha: datetime = Field(sa_column=columna_fecha())
+
+class ConfiguracionSistema(SQLModel, table=True):
+    """Ajustes del hotel que no pertenecen a ninguna habitación ni reserva.
+
+    Hoy guarda uno solo: qué modo de precio rige. Es una tabla clave-valor
+    porque la alternativa —una columna repetida en cada habitación— fue
+    justamente lo que permitió que distintas habitaciones quedaran en modos
+    distintos sin que nadie lo decidiera.
+    """
+    clave: str = Field(primary_key=True)
+    valor: str
+
 
 class Actividad(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -476,6 +493,7 @@ class ReservaEntrada(BaseModel):
     forma_pago: str = "pendiente"
     fecha_checkin: datetime
     fecha_checkout: datetime
+    mascota: bool = False
 
 class ReservaActualizar(BaseModel):
     habitacion_id: Optional[int] = None
@@ -774,6 +792,72 @@ def sincronizar_columnas_faltantes():
         print("✅ [Esquema] Todas las columnas de los modelos existen en la base")
 
 
+# Lista de precios por capacidad, acordada con el dueño en diciembre de 2026.
+# Cada entrada es: capacidad -> (mínimo, máximo, descuento por noche si transfiere).
+# La de 7 personas lleva el mismo rango que la de 6, por decisión del dueño.
+LISTA_DE_PRECIOS_POR_CAPACIDAD = {
+    2: (75000, 90000, 5000),
+    3: (85000, 98000, 5000),
+    4: (120000, 140000, 10000),
+    5: (135000, 150000, 15000),
+    6: (145000, 160000, 15000),
+    7: (145000, 160000, 15000),
+}
+CLAVE_LISTA_PRECIOS = "lista_precios_aplicada"
+VERSION_LISTA_PRECIOS = "2026-12-capacidad"
+
+
+def aplicar_lista_de_precios():
+    """Carga la lista de precios por capacidad. Corre una sola vez.
+
+    Hace falta porque desde acá no hay acceso a la base de producción, así que
+    los precios no se pueden cargar a mano. Queda registrada en
+    `configuracionsistema` con su versión: si el dueño después cambia un precio
+    desde el panel, un redeploy no se lo pisa.
+
+    No toca las habitaciones cuya capacidad no esté en la lista; las informa.
+    """
+    try:
+        with Session(engine) as db:
+            ya = db.get(ConfiguracionSistema, CLAVE_LISTA_PRECIOS)
+            if ya and ya.valor == VERSION_LISTA_PRECIOS:
+                print(f"ℹ️ [Precios] La lista {VERSION_LISTA_PRECIOS} ya estaba aplicada")
+                return {"aplicada": False, "actualizadas": 0, "sin_lista": []}
+
+            habitaciones = db.exec(select(Habitacion)).all()
+            actualizadas, sin_lista = [], []
+
+            for hab in habitaciones:
+                tarifa = LISTA_DE_PRECIOS_POR_CAPACIDAD.get(hab.capacidad)
+                if not tarifa:
+                    sin_lista.append(hab.numero)
+                    continue
+                minimo, maximo, descuento = tarifa
+                hab.precio_minimo = minimo
+                hab.precio_maximo = maximo
+                hab.descuento_transferencia = descuento
+                # El precio fijo queda igual al piso del rango: así, si algún
+                # día se pasa a modo fijo, el huésped no se encuentra con otro
+                # número. Tener los dos campos en desacuerdo fue el problema.
+                hab.precio = minimo
+                db.add(hab)
+                actualizadas.append(hab.numero)
+
+            registro = ya or ConfiguracionSistema(clave=CLAVE_LISTA_PRECIOS, valor="")
+            registro.valor = VERSION_LISTA_PRECIOS
+            db.add(registro)
+            db.commit()
+
+            print(f"✅ [Precios] Lista {VERSION_LISTA_PRECIOS} aplicada a {len(actualizadas)} habitaciones")
+            if sin_lista:
+                print(f"⚠️ [Precios] Sin tarifa para su capacidad: habitaciones {sorted(sin_lista)}")
+            return {"aplicada": True, "actualizadas": len(actualizadas), "sin_lista": sorted(sin_lista)}
+    except Exception as e:
+        # Nunca debe impedir que la app arranque.
+        print(f"⚠️ [Precios] No se pudo aplicar la lista: {e}")
+        return {"aplicada": False, "error": str(e)}
+
+
 @app.on_event("startup")
 def crear_tablas():
     """Deja la base al día con los modelos, sin tocar los datos.
@@ -797,6 +881,7 @@ def crear_tablas():
 
     sincronizar_columnas_faltantes()
     migrar_fechas_a_timestamptz()
+    aplicar_lista_de_precios()
 
     # Bootstrap de usuarios vía variables de entorno (útil cuando no hay acceso a shell).
     # Si el email no existe, lo crea. Si existe, no toca nada.
@@ -1120,71 +1205,133 @@ class HabitacionEntrada(BaseModel):
     precio: Optional[float] = None
     precio_minimo: Optional[float] = None
     precio_maximo: Optional[float] = None
+    descuento_transferencia: Optional[float] = None
     capacidad: Optional[int] = 2
     descripcion: Optional[str] = None
 
-def calcular_precio_dinamico(habitacion: Habitacion, fecha_checkin: datetime, fecha_checkout: datetime, db: Session) -> float:
+
+class ModoPrecioEntrada(BaseModel):
+    modo: str
+
+# ─────────── MODO DE PRECIO ───────────
+# El sistema tenía los dos precios cargados a la vez (fijo y rango) y cada
+# canal elegía por su cuenta cuál leer: la web cobraba el rango, el panel
+# mostraba el fijo y el bot cotizaba con uno y guardaba con el otro. No había
+# ningún lugar donde constara cuál mandaba. Ahora hay uno solo, y es global:
+# por habitación volvería a permitir que la mitad del hotel quede en un modo
+# y la otra mitad en el otro, que es exactamente como se llegó hasta acá.
+MODO_PRECIO_FIJO = "fijo"
+MODO_PRECIO_DINAMICO = "dinamico"
+MODOS_DE_PRECIO = (MODO_PRECIO_FIJO, MODO_PRECIO_DINAMICO)
+CLAVE_MODO_PRECIO = "modo_precio"
+MODO_PRECIO_POR_DEFECTO = MODO_PRECIO_DINAMICO
+
+
+def obtener_modo_precio(db: Session) -> str:
+    """Qué precio rige hoy en todo el hotel."""
+    fila = db.get(ConfiguracionSistema, CLAVE_MODO_PRECIO)
+    if fila and fila.valor in MODOS_DE_PRECIO:
+        return fila.valor
+    return MODO_PRECIO_POR_DEFECTO
+
+
+def guardar_modo_precio(db: Session, modo: str) -> str:
+    if modo not in MODOS_DE_PRECIO:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Modo de precio inválido. Use '{MODO_PRECIO_FIJO}' o '{MODO_PRECIO_DINAMICO}'",
+        )
+    fila = db.get(ConfiguracionSistema, CLAVE_MODO_PRECIO)
+    if fila:
+        fila.valor = modo
+    else:
+        fila = ConfiguracionSistema(clave=CLAVE_MODO_PRECIO, valor=modo)
+    db.add(fila)
+    db.commit()
+    return modo
+
+
+def tasa_de_ocupacion(fecha_checkin: datetime, fecha_checkout: datetime, db: Session) -> float:
+    """Qué proporción del hotel está tomada en esas fechas. 0 = vacío, 1 = lleno.
+
+    Se mide sobre TODAS las habitaciones, no sólo las del mismo tipo: la idea
+    del precio por disponibilidad es que suba cuando queda poco lugar en el
+    hotel, sea del tipo que sea.
     """
-    Calcula el precio dinámico de una habitación basado en la disponibilidad TOTAL del hotel.
-    
-    La disponibilidad se calcula sobre TODAS las habitaciones del hotel, no solo del mismo tipo.
-    Esto permite que los precios suban cuando el hotel está lleno en general.
-    
-    Fórmula: precio = precio_minimo + (precio_maximo - precio_minimo) * (1 - disponibilidad)
-    Donde disponibilidad = habitaciones_disponibles / habitaciones_totales (de todo el hotel)
-    
-    Si no hay rango de precios, usa el precio fijo.
-    """
-    # Si no hay rango de precios, usar precio fijo
-    if not habitacion.precio_minimo or not habitacion.precio_maximo:
-        return habitacion.precio or 0
-    
-    # Calcular disponibilidad basada en TODAS las habitaciones del hotel
-    todas_habitaciones_hotel = db.exec(select(Habitacion)).all()
-    total_habitaciones_hotel = len(todas_habitaciones_hotel)
-    
-    # Contar habitaciones ocupadas en el rango de fechas (de todo el hotel)
-    reservas_ocupadas = db.exec(
+    total = len(db.exec(select(Habitacion)).all())
+    if total == 0:
+        return 0.0
+
+    reservas = db.exec(
         select(Reserva).where(
             Reserva.fecha_checkin < fecha_checkout,
             Reserva.fecha_checkout > fecha_checkin,
-            Reserva.estado != "cancelada"
+            Reserva.estado != "cancelada",
         )
     ).all()
-    
-    # Obtener IDs únicos de habitaciones ocupadas
-    habitaciones_ocupadas = set(r.habitacion_id for r in reservas_ocupadas if r.habitacion_id)
-    habitaciones_disponibles = total_habitaciones_hotel - len(habitaciones_ocupadas)
-    
-    # Calcular tasa de disponibilidad global (0 = todas ocupadas, 1 = todas disponibles)
-    if total_habitaciones_hotel == 0:
-        disponibilidad = 1.0
-    else:
-        disponibilidad = max(0.0, min(1.0, habitaciones_disponibles / total_habitaciones_hotel))
-    
-    # Calcular precio dinámico: menos disponibilidad = precio más alto
-    # precio = precio_minimo + (precio_maximo - precio_minimo) * (1 - disponibilidad)
-    precio_dinamico = habitacion.precio_minimo + (habitacion.precio_maximo - habitacion.precio_minimo) * (1 - disponibilidad)
-    
-    # Redondear a número entero para facilitar el manejo de cambio
-    return int(round(precio_dinamico))
+    ocupadas = {r.habitacion_id for r in reservas if r.habitacion_id}
 
-def cotizar_estadia(habitacion, fecha_checkin, fecha_checkout, mascota, db):
+    return max(0.0, min(1.0, len(ocupadas) / total))
+
+
+def calcular_precio_dinamico(
+    habitacion: Habitacion,
+    fecha_checkin: datetime,
+    fecha_checkout: datetime,
+    db: Session,
+    modo: Optional[str] = None,
+) -> float:
+    """El precio de UNA noche. Único lugar donde se decide fijo contra rango.
+
+    En modo fijo manda `precio`. En modo dinámico el precio arranca en
+    `precio_minimo` con el hotel vacío y llega a `precio_maximo` con el hotel
+    lleno:
+
+        precio = mínimo + (máximo − mínimo) × ocupación
+
+    Una habitación sin rango cargado cae al precio fijo: no hay entre qué
+    valores variar. Eso no es un modo distinto, es un dato que falta, y el
+    panel lo marca para que se vea.
+    """
+    modo = modo or obtener_modo_precio(db)
+
+    if modo == MODO_PRECIO_FIJO:
+        return float(habitacion.precio or 0)
+
+    minimo = habitacion.precio_minimo
+    maximo = habitacion.precio_maximo
+    if minimo is None or maximo is None:
+        return float(habitacion.precio or 0)
+
+    # Un rango invertido es un error de carga, no una orden de bajar el precio.
+    if maximo < minimo:
+        maximo = minimo
+
+    ocupacion = tasa_de_ocupacion(fecha_checkin, fecha_checkout, db)
+    return float(round(minimo + (maximo - minimo) * ocupacion))
+
+
+def es_transferencia(forma_pago: Optional[str]) -> bool:
+    return "transferencia" in (forma_pago or "").strip().lower()
+
+
+def cotizar_estadia(habitacion, fecha_checkin, fecha_checkout, mascota, db, forma_pago=None):
     """Cotiza una estadía. Único camino de precio del sistema.
 
-    El bot cotizaba con `habitacion.precio` (el precio fijo) mientras el panel
-    usaba `calcular_precio_dinamico`, así que para las mismas fechas el huésped
-    de WhatsApp veía un número y el panel otro — y la reserva que creaba el bot
-    quedaba guardada con el precio fijo.
+    Lo usan el panel, la página web y el bot. Antes cada uno calculaba por su
+    lado y el mismo cuarto salía distinto según por dónde entrara el huésped;
+    el bot llegaba a cotizar un número y guardar otro.
 
-    `calcular_precio_dinamico` necesita `precio_minimo`/`precio_maximo`, que no
-    vienen en las habitaciones que arma el repositorio de disponibilidad: por
-    eso se relee la habitación de la base cuando faltan. Sin eso la función
-    cortaba en su primer `if` y devolvía el precio fijo igual.
+    Devuelve siempre las dos puntas —con y sin descuento por transferencia—
+    para que cualquier pantalla pueda mostrarlas, y además `precio_total` ya
+    resuelto según la `forma_pago` que se le pase. Quien cobra pasa la forma
+    de pago; quien sólo muestra, no.
     """
     from app.services.availability_service import calculate_nights, calculate_pricing
     from types import SimpleNamespace
 
+    # Las habitaciones que arma el repositorio de disponibilidad vienen sin los
+    # campos de precio, así que se relee la de la base cuando falta alguno.
     if getattr(habitacion, "precio_minimo", None) is None and getattr(habitacion, "id", None):
         completa = db.get(Habitacion, habitacion.id)
         if completa is not None:
@@ -1193,7 +1340,7 @@ def cotizar_estadia(habitacion, fecha_checkin, fecha_checkout, mascota, db):
     noches = calculate_nights(fecha_checkin, fecha_checkout)
     precio_noche = calcular_precio_dinamico(habitacion, fecha_checkin, fecha_checkout, db)
 
-    return calculate_pricing(
+    precios = calculate_pricing(
         habitacion=SimpleNamespace(
             precio=precio_noche,
             numero=habitacion.numero,
@@ -1204,6 +1351,91 @@ def cotizar_estadia(habitacion, fecha_checkin, fecha_checkout, mascota, db):
         mascota=bool(mascota),
     )
 
+    # El descuento por transferencia es por noche, igual que el extra de mascota.
+    descuento_por_noche = float(getattr(habitacion, "descuento_transferencia", None) or 0)
+    descuento = min(descuento_por_noche * noches, precios["precio_total"])
+
+    precios["descuento_por_noche"] = descuento_por_noche
+    precios["descuento_transferencia"] = descuento
+    precios["precio_total_lista"] = precios["precio_total"]
+    precios["precio_total_transferencia"] = precios["precio_total"] - descuento
+
+    if es_transferencia(forma_pago):
+        precios["precio_total"] = precios["precio_total_transferencia"]
+        precios["pago_con_descuento"] = True
+    else:
+        precios["pago_con_descuento"] = False
+
+    return precios
+
+
+@app.get("/configuracion/modo-precio")
+def leer_modo_precio(db: Session = Depends(obtener_db), token: dict = Depends(verificar_token)):
+    """Qué precio rige hoy: el fijo o el que varía con la disponibilidad."""
+    modo = obtener_modo_precio(db)
+    habitaciones = db.exec(select(Habitacion)).all()
+
+    # Una habitación en modo dinámico sin rango cargado cobra su precio fijo
+    # igual. Es el agujero por el que se coló el problema anterior, así que se
+    # informa para poder mostrarlo.
+    sin_rango = [
+        h.numero for h in habitaciones
+        if h.precio_minimo is None or h.precio_maximo is None
+    ]
+    sin_precio_fijo = [h.numero for h in habitaciones if not h.precio]
+
+    return {
+        "modo": modo,
+        "habitaciones_sin_rango": sorted(sin_rango),
+        "habitaciones_sin_precio_fijo": sorted(sin_precio_fijo),
+        "incompletas": sorted(sin_rango if modo == MODO_PRECIO_DINAMICO else sin_precio_fijo),
+    }
+
+
+@app.put("/configuracion/modo-precio")
+def cambiar_modo_precio(
+    data: ModoPrecioEntrada,
+    db: Session = Depends(obtener_db),
+    token: dict = Depends(verificar_token),
+):
+    """Cambia el modo de precio de todo el hotel. Sólo el dueño."""
+    if token.get("rol") != "dueño":
+        raise HTTPException(status_code=403, detail="Sólo el dueño puede cambiar el modo de precio")
+
+    modo = guardar_modo_precio(db, data.modo)
+    return {"modo": modo, "mensaje": f"Modo de precio: {modo}"}
+
+
+@app.get("/habitaciones/{habitacion_id}/cotizar")
+def cotizar_habitacion(
+    habitacion_id: int,
+    fecha_checkin: str = Query(..., description="YYYY-MM-DD"),
+    fecha_checkout: str = Query(..., description="YYYY-MM-DD"),
+    mascota: bool = False,
+    forma_pago: Optional[str] = None,
+    db: Session = Depends(obtener_db),
+    token: dict = Depends(verificar_token),
+):
+    """El precio que corresponde cobrar por esta estadía.
+
+    Lo usa el panel para proponer el precio al cargar una reserva, en vez de
+    que lo escriba cada uno de memoria. Es la misma cotización que ve el
+    huésped en la web y en WhatsApp.
+    """
+    habitacion = db.get(Habitacion, habitacion_id)
+    if not habitacion:
+        raise HTTPException(status_code=404, detail="Habitación no encontrada")
+
+    try:
+        checkin = datetime.strptime(fecha_checkin, "%Y-%m-%d").replace(tzinfo=ARGENTINA_TZ)
+        checkout = datetime.strptime(fecha_checkout, "%Y-%m-%d").replace(tzinfo=ARGENTINA_TZ)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Formato de fecha inválido. Use YYYY-MM-DD")
+
+    precios = cotizar_estadia(habitacion, checkin, checkout, mascota, db, forma_pago)
+    precios["modo"] = obtener_modo_precio(db)
+    return precios
+
 
 @app.post("/habitaciones")
 def agregar_habitacion(data: HabitacionEntrada, db: Session = Depends(obtener_db), token: dict = Depends(verificar_token)):
@@ -1213,6 +1445,7 @@ def agregar_habitacion(data: HabitacionEntrada, db: Session = Depends(obtener_db
         precio=data.precio,
         precio_minimo=data.precio_minimo,
         precio_maximo=data.precio_maximo,
+        descuento_transferencia=data.descuento_transferencia,
         capacidad=data.capacidad,
         descripcion=data.descripcion
     )
@@ -1342,6 +1575,7 @@ def actualizar_habitacion(
     habitacion.precio = data.precio
     habitacion.precio_minimo = data.precio_minimo
     habitacion.precio_maximo = data.precio_maximo
+    habitacion.descuento_transferencia = data.descuento_transferencia
     habitacion.capacidad = data.capacidad
     habitacion.descripcion = data.descripcion
     
@@ -2672,6 +2906,8 @@ def crear_reserva_simple(data: ReservaEntrada, db: Session = Depends(obtener_db)
         forma_pago=data.forma_pago,
         nombre_huesped=data.nombre_huesped,
         cliente_id=0,
+        origen="gestion",
+        mascota=bool(data.mascota),
     )
     db.add(reserva)
     db.commit()
@@ -2784,7 +3020,9 @@ def crear_reserva_desde_gestion(data: ReservaGestion, db: Session = Depends(obte
             seña=data.seña,
             total_estadia=data.precio_total,
             forma_pago=data.forma_pago,
-            nombre_huesped=data.nombre_completo
+            nombre_huesped=data.nombre_completo,
+            origen="gestion",
+            mascota=bool(data.mascota)
         )
         db.add(reserva)
         db.commit()
@@ -2825,7 +3063,8 @@ def obtener_todas_las_reservas(db: Session = Depends(obtener_db), token: dict = 
             "forma_pago": reserva.forma_pago,
             "nombre_huesped": reserva.nombre_huesped,
             "origen": reserva.origen,
-            "estado": reserva.estado
+            "estado": reserva.estado,
+            "mascota": bool(reserva.mascota)
         }
         
         # Obtener celular del cliente si existe
@@ -2879,7 +3118,8 @@ def obtener_reservas_por_dia(fecha: str, db: Session = Depends(obtener_db), toke
             "forma_pago": reserva.forma_pago,
             "nombre_huesped": reserva.nombre_huesped,
             "origen": reserva.origen,
-            "estado": reserva.estado
+            "estado": reserva.estado,
+            "mascota": bool(reserva.mascota)
         }
         
         # Obtener datos del cliente si existe
@@ -3350,15 +3590,20 @@ def verificar_disponibilidad(
             
             # Si no hay reservas solapadas, la habitación está disponible
             if not reservas_solapadas:
-                # Calcular precio dinámico si hay rango configurado
+                # El precio de la noche según el modo que rija hoy.
                 precio_mostrar = calcular_precio_dinamico(habitacion, fecha_checkin, fecha_checkout, db)
-                
+                descuento_noche = float(habitacion.descuento_transferencia or 0)
+
                 habitaciones_disponibles.append({
                     "id": habitacion.id,
                     "numero": habitacion.numero,
                     "tipo": habitacion.tipo,
                     "capacidad": habitacion.capacidad,
-                    "precio": precio_mostrar,  # Precio dinámico calculado
+                    "precio": precio_mostrar,
+                    # Lo que paga por noche quien transfiere, para que la web
+                    # pueda mostrar las dos puntas sin recalcular nada.
+                    "precio_transferencia": max(0.0, precio_mostrar - descuento_noche),
+                    "descuento_transferencia": descuento_noche,
                     "precio_fijo": habitacion.precio,  # Precio fijo original (si existe)
                     "precio_minimo": habitacion.precio_minimo,
                     "precio_maximo": habitacion.precio_maximo,
@@ -3598,17 +3843,22 @@ def crear_reserva_desde_web(data: ReservaWeb, db: Session = Depends(obtener_db))
             db.refresh(cliente)
             print(f"✅ Nuevo cliente creado: {cliente.nombre} (DNI: {dni_web})")
         
-        # Calcular precio total
-        noches = (fecha_checkout - fecha_checkin).days
-        if noches <= 0:
-            noches = 1  # Mínimo una noche
-            
-        precio_total = precio_por_noche * noches
-        
-        # Agregar costo de mascota
+        # Precio por el mismo camino que el panel y el bot. Antes acá se
+        # recalculaba a mano, y la mascota se cobraba una sola vez mientras el
+        # bot la cobraba por noche: la misma estadía salía distinta según por
+        # dónde entrara el huésped.
+        habitacion_db = db.get(Habitacion, habitacion_id)
+        precios = cotizar_estadia(
+            habitacion_db, fecha_checkin, fecha_checkout, data.pet, db, data.tipoPago
+        )
+        noches = precios["noches"]
+        precio_por_noche = precios["precio_por_noche"]
+        precio_total = precios["precio_total"]
+
         if data.pet:
-            precio_total += 7000
-            print(f"🐾 Costo de mascota agregado: +$7.000")
+            print(f"🐾 Costo de mascota: +${precios['extra_mascota']:,.0f} ({noches} noche/s)")
+        if precios["descuento_transferencia"]:
+            print(f"🏦 Descuento por transferencia: -${precios['descuento_transferencia']:,.0f}")
         
         # ✅ PROCESAR SEÑA Y TIPO DE PAGO CORRECTAMENTE
         # Usar el monto de seña enviado desde el frontend (50% calculado)
@@ -3632,7 +3882,9 @@ def crear_reserva_desde_web(data: ReservaWeb, db: Session = Depends(obtener_db))
             seña=monto_sena,  # ✅ AHORA GUARDA LA SEÑA CORRECTAMENTE
             total_estadia=precio_total,
             forma_pago=estado_pago,  # ✅ ESTABLECE EL ESTADO CORRECTO
-            nombre_huesped=nombre_completo
+            nombre_huesped=nombre_completo,
+            origen="web",
+            mascota=bool(data.pet)
         )
         db.add(reserva)
         db.commit()
@@ -3716,7 +3968,8 @@ def disponibilidad_inteligente(data: DisponibilidadInteligenteEntrada, db: Sessi
             get_available_rooms,
             pick_best_room,
             calculate_pricing,
-            calculate_nights
+            calculate_nights,
+            EXTRA_MASCOTA_POR_NOCHE
         )
         
         # Obtener habitaciones disponibles usando el service
@@ -3881,12 +4134,24 @@ def crear_reserva_bot(data: ReservaBotEntrada, db: Session = Depends(obtener_db)
         if noches <= 0:
             noches = 1
         
-        # Calcular precios (precio_override permite al bot aplicar tarifas especiales:
-        # 1 persona, viajante de trabajo, etc. sin tocar el precio base del cuarto)
-        precio_por_noche = data.precio_override if data.precio_override else (habitacion.precio if habitacion.precio else 0)
-        precio_base = precio_por_noche * noches
-        extra_mascota = 7000 * noches if data.mascota else 0
-        precio_total = precio_base + extra_mascota
+        # El bot cotizaba la estadía con `cotizar_estadia` y después guardaba la
+        # reserva con `habitacion.precio`: le prometía un precio al huésped por
+        # WhatsApp y registraba otro. Ahora guarda lo mismo que cotizó.
+        # `precio_override` sigue existiendo para tarifas especiales (1 persona,
+        # viajante de trabajo) sin tocar el precio del cuarto.
+        if data.precio_override:
+            precio_por_noche = data.precio_override
+            precio_base = precio_por_noche * noches
+            extra_mascota = EXTRA_MASCOTA_POR_NOCHE * noches if data.mascota else 0
+            precio_total = precio_base + extra_mascota
+        else:
+            precios = cotizar_estadia(
+                habitacion, fecha_checkin, fecha_checkout, data.mascota, db
+            )
+            precio_por_noche = precios["precio_por_noche"]
+            precio_base = precios["precio_base"]
+            extra_mascota = precios["extra_mascota"]
+            precio_total = precios["precio_total"]
 
         # Calcular seña (50% del total)
         seña = precio_total * 0.5
@@ -3909,7 +4174,8 @@ def crear_reserva_bot(data: ReservaBotEntrada, db: Session = Depends(obtener_db)
             total_estadia=precio_total,
             forma_pago="PENDIENTE_SEÑA",  # Estado inicial: pendiente de seña
             nombre_huesped=data.nombre_completo + (f" ({observaciones_texto})" if observaciones_texto else ""),
-            origen="whatsapp"  # Marcar origen
+            origen="whatsapp",  # Marcar origen
+            mascota=bool(data.mascota)
         )
         db.add(reserva)
         db.commit()
@@ -4429,7 +4695,8 @@ def handle_bot_message(
                             total_estadia=precios["precio_total"],
                             forma_pago="PENDIENTE_SEÑA",
                             nombre_huesped=nombre_temp,
-                            origen="whatsapp"
+                            origen="whatsapp",
+                            mascota=bool(chat_session.mascota)
                         )
                         db.add(nueva_reserva)
                         db.commit()

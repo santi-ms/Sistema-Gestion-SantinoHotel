@@ -127,17 +127,28 @@ def calculate_pricing(
 def calculate_nights(checkin: datetime, checkout: datetime) -> int:
     """
     Calcula el número de noches entre checkin y checkout.
-    
+
+    Se cuenta por día de calendario argentino, no por horas transcurridas.
+    Una estadía del 10 al 12 son dos noches —la del 10 y la del 11— entre
+    cuando se entre y cuando se salga. Restar los instantes daba otra cosa:
+    con ingreso a las 14:00 y salida a las 10:00 la diferencia es un día y
+    veinte horas, y `.days` lo truncaba a UNA noche. Hoy las reservas se
+    guardan a medianoche y no se nota, pero cualquier reserva con hora real
+    se cobraría de menos.
+
     Args:
         checkin: Fecha de check-in
         checkout: Fecha de check-out
-        
+
     Returns:
         Número de noches (mínimo 1)
     """
-    if checkout <= checkin:
+    from hotel import dia_argentina
+
+    dia_entrada = dia_argentina(checkin)
+    dia_salida = dia_argentina(checkout)
+    if dia_entrada is None or dia_salida is None:
         return 1
-    
-    noches = (checkout - checkin).days
-    return max(1, noches)
+
+    return max(1, (dia_salida - dia_entrada).days)
 
