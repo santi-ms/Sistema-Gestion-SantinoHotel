@@ -1,7 +1,15 @@
 fastapi
 uvicorn
 sqlmodel
-passlib
+# passlib necesita un backend para bcrypt y NO lo arrastra solo. Faltaba
+# declararlo: venía instalado de rebote y un rebuild limpio lo dejó afuera,
+# así que el login empezó a tirar "MissingBackendError: bcrypt: no backends
+# available" y el panel entero quedó inutilizable.
+# Van con versión acotada porque passlib 1.7.4 se rompe con bcrypt >= 4.1
+# (lee bcrypt.__about__, que ya no existe). Este par está verificado, y
+# verifica también los hashes que ya están guardados.
+passlib>=1.9.6,<2
+bcrypt>=5.1,<6
 python-jose[cryptography]
 python-multipart
 pydantic

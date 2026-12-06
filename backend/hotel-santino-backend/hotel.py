@@ -1004,6 +1004,15 @@ def crear_tablas():
     aplicar_lista_de_precios()
     completar_estado_de_pago()
 
+    # Falla ruidosamente en los logs si no se pueden hashear contraseñas: sin
+    # esto nadie entra al panel y el síntoma no dice por qué.
+    try:
+        pwd_context.hash("comprobacion-de-arranque")
+        print("✅ [Startup] Hasher de contraseñas operativo")
+    except Exception as e:
+        print(f"🚨 [Startup] NO SE PUEDEN HASHEAR CONTRASEÑAS: {e}")
+        print("🚨 [Startup] Nadie va a poder iniciar sesión. Falta el paquete 'bcrypt'.")
+
     # Bootstrap de usuarios vía variables de entorno (útil cuando no hay acceso a shell).
     # Si el email no existe, lo crea. Si existe, no toca nada.
     def _bootstrap_user(email_var: str, pass_var: str, rol: "Rol"):
@@ -5657,6 +5666,20 @@ def diagnostico_del_sistema(db: Session = Depends(obtener_db)):
         "commit": os.getenv("RAILWAY_GIT_COMMIT_SHA", "desconocido")[:8],
         "problemas": [],
     }
+
+    # ¿Se pueden hashear contraseñas? Sin esto no entra nadie al panel, y el
+    # navegador sólo muestra un error que no dice nada. Pasó: passlib necesita
+    # un backend para bcrypt y no lo arrastra solo, así que un rebuild que no
+    # lo instaló dejó el login tirando "MissingBackendError".
+    try:
+        pwd_context.hash("comprobacion-de-arranque")
+        informe["hasher"] = "ok"
+    except Exception as e:
+        informe["hasher"] = f"{type(e).__name__}: {e}"
+        informe["problemas"].append(
+            "No se pueden hashear contraseñas: nadie puede iniciar sesión. "
+            "Suele ser que falta el paquete 'bcrypt'."
+        )
 
     # ¿El esquema tiene lo que los modelos declaran?
     try:
