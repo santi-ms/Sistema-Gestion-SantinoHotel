@@ -174,13 +174,20 @@ export default function ConfiguracionPrecios() {
   const [form, setForm] = useState({
     precio_minimo: "",
     precio_maximo: "",
-    precio: ""
+    precio: "",
+    descuento_transferencia: ""
   });
   const [formMasivo, setFormMasivo] = useState({
     capacidad: "",
     precio_minimo: "",
-    precio_maximo: ""
+    precio_maximo: "",
+    descuento_transferencia: ""
   });
+  // Qué precio rige hoy en todo el hotel: el fijo o el que varía con la
+  // disponibilidad. Antes estaban los dos cargados a la vez y cada canal
+  // elegía por su cuenta.
+  const [modoPrecio, setModoPrecio] = useState(null);
+  const [cambiandoModo, setCambiandoModo] = useState(false);
 
   const [cotizaciones, setCotizaciones] = useState({
     usdVenta: null,
@@ -236,7 +243,44 @@ export default function ConfiguracionPrecios() {
   // Cargar habitaciones
   useEffect(() => {
     cargarHabitaciones();
+    cargarModoPrecio();
   }, [fechaCheckin, fechaCheckout]);
+
+  const cargarModoPrecio = useCallback(async () => {
+    try {
+      const res = await axios.get(`${API_BASE_URL}/configuracion/modo-precio`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      setModoPrecio(res.data);
+    } catch (error) {
+      console.error("Error al cargar el modo de precio:", error);
+      setModoPrecio(null);
+    }
+  }, [token]);
+
+  const cambiarModoPrecio = async (modo) => {
+    if (modo === modoPrecio?.modo) return;
+    setCambiandoModo(true);
+    try {
+      await axios.put(`${API_BASE_URL}/configuracion/modo-precio`, { modo }, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      success(
+        modo === "dinamico"
+          ? "Los precios ahora varían según la disponibilidad"
+          : "Los precios ahora son fijos"
+      );
+      await cargarModoPrecio();
+      await cargarHabitaciones();
+    } catch (error) {
+      console.error("Error al cambiar el modo de precio:", error);
+      errorToast(
+        error.response?.data?.detail || "No se pudo cambiar el modo de precio"
+      );
+    } finally {
+      setCambiandoModo(false);
+    }
+  };
 
   const cargarHabitaciones = async () => {
     setCargando(true);
@@ -262,6 +306,7 @@ export default function ConfiguracionPrecios() {
   };
 
   const esDueño = userRole === "dueño";
+  const esModoFijo = modoPrecio?.modo === "fijo";
 
   // Filtrar habitaciones
   const habitacionesFiltradas = habitaciones.filter(hab => {
@@ -288,13 +333,14 @@ export default function ConfiguracionPrecios() {
     setForm({
       precio_minimo: hab.precio_minimo || "",
       precio_maximo: hab.precio_maximo || "",
-      precio: hab.precio || ""
+      precio: hab.precio || "",
+      descuento_transferencia: hab.descuento_transferencia || ""
     });
     setEditandoId(hab.id);
   };
 
   const cancelarEdicion = () => {
-    setForm({ precio_minimo: "", precio_maximo: "", precio: "" });
+    setForm({ precio_minimo: "", precio_maximo: "", precio: "", descuento_transferencia: "" });
     setEditandoId(null);
   };
 
@@ -308,18 +354,37 @@ export default function ConfiguracionPrecios() {
       const precioMin = form.precio_minimo ? parseFloat(form.precio_minimo) : null;
       const precioMax = form.precio_maximo ? parseFloat(form.precio_maximo) : null;
       const precio = form.precio ? parseFloat(form.precio) : null;
+      const descuento = form.descuento_transferencia
+        ? parseFloat(form.descuento_transferencia)
+        : null;
 
-      if (precioMin && precioMax && precioMin >= precioMax) {
-        errorToast("El precio mínimo debe ser menor al precio máximo");
+      // Mínimo IGUAL a máximo es válido: es un precio que no varía. Exigir que
+      // fuera estrictamente menor es lo que llevó a poner máximos terminados
+      // en $0,01 para poder guardar.
+      if (precioMin !== null && precioMax !== null && precioMin > precioMax) {
+        errorToast("El precio mínimo no puede ser mayor al máximo");
+        return;
+      }
+
+      if (esModoFijo && !precio) {
+        errorToast("Poné el precio por noche");
+        return;
+      }
+
+      if (!esModoFijo && (precioMin === null || precioMax === null)) {
+        errorToast("Poné el precio mínimo y el máximo");
         return;
       }
 
       await axios.put(`${API_BASE_URL}/habitaciones/${editandoId}`, {
         numero: hab.numero,
         tipo: hab.tipo,
-        precio: precio,
-        precio_minimo: precioMin,
-        precio_maximo: precioMax,
+        // El campo que el modo no usa conserva lo que tenía: cambiar de modo
+        // no debe borrar el otro precio.
+        precio: esModoFijo ? precio : (hab.precio ?? null),
+        precio_minimo: esModoFijo ? (hab.precio_minimo ?? null) : precioMin,
+        precio_maximo: esModoFijo ? (hab.precio_maximo ?? null) : precioMax,
+        descuento_transferencia: descuento,
         capacidad: hab.capacidad,
         descripcion: hab.descripcion
       }, {
@@ -355,10 +420,14 @@ export default function ConfiguracionPrecios() {
       return;
     }
 
-    if (precioMin >= precioMax) {
-      errorToast("El precio mínimo debe ser menor al precio máximo");
+    if (precioMin > precioMax) {
+      errorToast("El precio mínimo no puede ser mayor al máximo");
       return;
     }
+
+    const descuentoMasivo = formMasivo.descuento_transferencia
+      ? parseFloat(formMasivo.descuento_transferencia)
+      : null;
 
     // Filtrar habitaciones con esa capacidad
     const habitacionesACambiar = habitaciones.filter(h => h.capacidad === capacidad);
@@ -381,6 +450,7 @@ export default function ConfiguracionPrecios() {
             precio: hab.precio, // Mantener precio fijo si existe
             precio_minimo: precioMin,
             precio_maximo: precioMax,
+            descuento_transferencia: descuentoMasivo,
             capacidad: hab.capacidad,
             descripcion: hab.descripcion
           }, {
@@ -400,7 +470,7 @@ export default function ConfiguracionPrecios() {
         errorToast(`Error al actualizar ${errores} habitación${errores > 1 ? 'es' : ''}`);
       }
 
-      setFormMasivo({ capacidad: "", precio_minimo: "", precio_maximo: "" });
+      setFormMasivo({ capacidad: "", precio_minimo: "", precio_maximo: "", descuento_transferencia: "" });
       setMostrarConfiguracionMasiva(false);
       cargarHabitaciones();
     } catch (error) {
@@ -431,6 +501,74 @@ export default function ConfiguracionPrecios() {
   return (
     <AppLayout role="empleado" pageTitle="Lista de Precios">
       <div className="space-y-6 max-w-7xl mx-auto">
+
+        {/* Qué precio rige. Antes esto no se declaraba en ningún lado: el
+            sistema lo deducía de si había rango cargado, y como el formulario
+            obligaba a cargarlo, todas quedaron en dinámico sin que nadie lo
+            decidiera, mientras el panel seguía mostrando el precio fijo. */}
+        {modoPrecio && (
+          <div className="bg-white rounded-2xl shadow-lg p-6 border border-slate-200">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-semibold text-slate-800 flex items-center gap-2">
+                  <DollarSign className="w-5 h-5 text-orange-600" />
+                  Qué precio se está cobrando
+                </h2>
+                <p className="text-sm text-slate-600 mt-1">
+                  {modoPrecio.modo === "dinamico"
+                    ? "El precio arranca en el mínimo con el hotel vacío y sube hasta el máximo cuando se llena."
+                    : "Cada habitación cobra siempre su precio fijo, esté el hotel vacío o lleno."}
+                </p>
+                <p className="text-xs text-slate-500 mt-1">
+                  Vale para el panel, la página web y el bot de WhatsApp por igual.
+                </p>
+              </div>
+
+              {esDueño ? (
+                <div className="flex rounded-xl border border-slate-300 overflow-hidden shrink-0">
+                  {[
+                    { valor: "fijo", etiqueta: "Precio fijo" },
+                    { valor: "dinamico", etiqueta: "Según disponibilidad" }
+                  ].map((opcion) => (
+                    <button
+                      key={opcion.valor}
+                      onClick={() => cambiarModoPrecio(opcion.valor)}
+                      disabled={cambiandoModo}
+                      className={`px-4 py-2 text-sm font-medium transition-colors disabled:opacity-50 ${
+                        modoPrecio.modo === opcion.valor
+                          ? "bg-orange-500 text-white"
+                          : "bg-white text-slate-600 hover:bg-slate-50"
+                      }`}
+                    >
+                      {opcion.etiqueta}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <span className="px-3 py-1.5 rounded-lg bg-slate-100 text-slate-700 text-sm font-medium shrink-0">
+                  {modoPrecio.modo === "dinamico" ? "Según disponibilidad" : "Precio fijo"}
+                </span>
+              )}
+            </div>
+
+            {/* Una habitación sin el dato que el modo necesita cobra el otro
+                precio sin avisar. Ese fue el agujero la vez pasada. */}
+            {modoPrecio.incompletas?.length > 0 && (
+              <div className="mt-4 p-3 rounded-xl bg-amber-50 border border-amber-200">
+                <p className="text-sm text-amber-800">
+                  <strong>
+                    Habitación{modoPrecio.incompletas.length > 1 ? "es" : ""}{" "}
+                    {modoPrecio.incompletas.join(", ")}
+                  </strong>{" "}
+                  {modoPrecio.incompletas.length > 1 ? "no tienen" : "no tiene"}{" "}
+                  {modoPrecio.modo === "dinamico" ? "rango de precios" : "precio fijo"} cargado,
+                  así que {modoPrecio.incompletas.length > 1 ? "cobran" : "cobra"} el otro precio.
+                  Conviene cargárse{modoPrecio.incompletas.length > 1 ? "los" : "lo"}.
+                </p>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Configuración masiva por capacidad - Solo para dueño */}
         {esDueño && (
@@ -465,7 +603,7 @@ export default function ConfiguracionPrecios() {
 
             {mostrarConfiguracionMasiva && (
               <div className="mt-4 space-y-4">
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
                   <div>
                     <label className="block text-sm font-medium text-slate-700 mb-2">
                       Capacidad (personas) *
@@ -525,6 +663,18 @@ export default function ConfiguracionPrecios() {
                       value={formMasivo.precio_maximo}
                       onChange={(e) => setFormMasivo({...formMasivo, precio_maximo: e.target.value})}
                       placeholder="Ej: 120000"
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl px-4 py-3 text-slate-700 focus:outline-none focus:ring-2 focus:ring-orange-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium text-slate-700 mb-2">
+                      Descuento por transferencia
+                    </label>
+                    <input
+                      type="number"
+                      value={formMasivo.descuento_transferencia}
+                      onChange={(e) => setFormMasivo({...formMasivo, descuento_transferencia: e.target.value})}
+                      placeholder="Por noche. Ej: 5000"
                       className="w-full bg-slate-50 border border-slate-300 rounded-xl px-4 py-3 text-slate-700 focus:outline-none focus:ring-2 focus:ring-orange-500"
                     />
                   </div>
@@ -708,7 +858,7 @@ export default function ConfiguracionPrecios() {
                   <tr>
                     <th className="px-6 py-4 text-left text-sm font-medium text-slate-700">Habitación</th>
                     <th className="px-6 py-4 text-left text-sm font-medium text-slate-700">Tipo</th>
-                    <th className="px-6 py-4 text-right text-sm font-medium text-slate-700">Precio ARS</th>
+                    <th className="px-6 py-4 text-right text-sm font-medium text-slate-700">Se cobra</th>
                     <th className="px-6 py-4 text-right text-sm font-medium text-slate-700">
                       <span className="flex items-center justify-end gap-1">🇺🇸 USD</span>
                     </th>
@@ -724,11 +874,26 @@ export default function ConfiguracionPrecios() {
                 </thead>
                 <tbody className="divide-y divide-slate-200">
                   {habitacionesFiltradas.map((hab) => {
-                    const tieneRango = hab.precio_minimo && hab.precio_maximo;
-                    const precioActual = hab.precio || 0;
+                    const tieneRango =
+                      hab.precio_minimo !== null && hab.precio_minimo !== undefined &&
+                      hab.precio_maximo !== null && hab.precio_maximo !== undefined;
                     const precioMin = hab.precio_minimo || 0;
                     const precioMax = hab.precio_maximo || 0;
-                    const precioEnRango = tieneRango && precioActual >= precioMin && precioActual <= precioMax;
+                    const hayFechas = Boolean(fechaCheckin && fechaCheckout);
+
+                    // El precio que de verdad se está cobrando. Antes esta
+                    // columna mostraba siempre el precio fijo aunque la web
+                    // estuviera cobrando el rango, y por eso la Habitación 7
+                    // decía $110.000 acá mientras cobraba $150.000 afuera.
+                    // Con fechas elegidas el backend ya manda el calculado.
+                    const precioActual = esModoFijo
+                      ? (hab.precio || 0)
+                      : (hayFechas ? (hab.precio || 0) : (tieneRango ? precioMin : (hab.precio || 0)));
+
+                    // Le falta el dato que el modo vigente necesita, así que
+                    // está cobrando el otro precio sin avisar.
+                    const faltaDato = esModoFijo ? !hab.precio : !tieneRango;
+                    const descuento = hab.descuento_transferencia || 0;
                     
                     return (
                       <tr key={hab.id} className="hover:bg-slate-50 transition-colors duration-200">
@@ -747,7 +912,7 @@ export default function ConfiguracionPrecios() {
                         </td>
                         <td className="px-6 py-4 text-right">
                           <div className="flex items-center justify-end gap-2">
-                            {fechaCheckin && fechaCheckout && tieneRango && (
+                            {hayFechas && tieneRango && !esModoFijo && (
                               precioActual > precioMin ? (
                                 <TrendingUp className="w-4 h-4 text-red-500" />
                               ) : (
@@ -758,9 +923,16 @@ export default function ConfiguracionPrecios() {
                               {formatearMoneda(precioActual)}
                             </span>
                           </div>
-                          {fechaCheckin && fechaCheckout && tieneRango && (
-                            <p className="text-xs text-slate-500 mt-1">
-                              {precioEnRango ? "Precio dinámico calculado" : "Precio fijo"}
+                          <p className="text-xs text-slate-500 mt-1">
+                            {esModoFijo
+                              ? "Precio fijo"
+                              : hayFechas
+                                ? "Para esas fechas"
+                                : "Desde, con el hotel vacío"}
+                          </p>
+                          {faltaDato && (
+                            <p className="text-xs text-amber-600 mt-0.5">
+                              Sin {esModoFijo ? "precio fijo" : "rango"} cargado
                             </p>
                           )}
                         </td>
@@ -798,6 +970,14 @@ export default function ConfiguracionPrecios() {
                                   style={{ width: '100%' }}
                                 ></div>
                               </div>
+                              {precioMin === precioMax && (
+                                <p className="text-xs text-slate-500 mt-1">No varía</p>
+                              )}
+                              {descuento > 0 && (
+                                <p className="text-xs text-blue-600 mt-1">
+                                  Transferencia: −{formatearMoneda(descuento)} por noche
+                                </p>
+                              )}
                             </div>
                           ) : (
                             <span className="text-sm text-slate-400 italic">Sin rango configurado</span>
@@ -855,49 +1035,82 @@ export default function ConfiguracionPrecios() {
                 Editar Precios - Habitación {habitaciones.find(h => h.id === editandoId)?.numero}
               </h3>
               
+              {/* El formulario pide sólo lo que el modo vigente usa. Antes
+                  exigía el rango aunque se quisiera precio fijo, y de ahí
+                  salieron los máximos terminados en $0,01. */}
               <div className="space-y-4">
+                {esModoFijo ? (
+                  <div>
+                    <label className="block text-sm font-medium text-slate-700 mb-2">
+                      Precio por noche
+                    </label>
+                    <input
+                      type="number"
+                      value={form.precio}
+                      onChange={(e) => setForm({...form, precio: e.target.value})}
+                      placeholder="Lo que se cobra por noche"
+                      className="w-full bg-slate-50 border border-slate-300 rounded-xl px-4 py-3 text-slate-700 focus:outline-none focus:ring-2 focus:ring-orange-500"
+                    />
+                  </div>
+                ) : (
+                  <>
+                    <div>
+                      <label className="block text-sm font-medium text-slate-700 mb-2">
+                        Precio mínimo
+                      </label>
+                      <input
+                        type="number"
+                        value={form.precio_minimo}
+                        onChange={(e) => setForm({...form, precio_minimo: e.target.value})}
+                        placeholder="Con el hotel vacío"
+                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-4 py-3 text-slate-700 focus:outline-none focus:ring-2 focus:ring-orange-500"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-sm font-medium text-slate-700 mb-2">
+                        Precio máximo
+                      </label>
+                      <input
+                        type="number"
+                        value={form.precio_maximo}
+                        onChange={(e) => setForm({...form, precio_maximo: e.target.value})}
+                        placeholder="Con el hotel lleno"
+                        className="w-full bg-slate-50 border border-slate-300 rounded-xl px-4 py-3 text-slate-700 focus:outline-none focus:ring-2 focus:ring-orange-500"
+                      />
+                    </div>
+                  </>
+                )}
+
                 <div>
                   <label className="block text-sm font-medium text-slate-700 mb-2">
-                    Precio Fijo (opcional)
+                    Descuento por transferencia (por noche)
                   </label>
                   <input
                     type="number"
-                    value={form.precio}
-                    onChange={(e) => setForm({...form, precio: e.target.value})}
-                    placeholder="Precio fijo si no hay rango"
+                    value={form.descuento_transferencia}
+                    onChange={(e) => setForm({...form, descuento_transferencia: e.target.value})}
+                    placeholder="Dejalo vacío si no hay descuento"
                     className="w-full bg-slate-50 border border-slate-300 rounded-xl px-4 py-3 text-slate-700 focus:outline-none focus:ring-2 focus:ring-orange-500"
                   />
                 </div>
-                
-                <div>
-                  <label className="block text-sm font-medium text-slate-700 mb-2">
-                    Precio Mínimo *
-                  </label>
-                  <input
-                    type="number"
-                    value={form.precio_minimo}
-                    onChange={(e) => setForm({...form, precio_minimo: e.target.value})}
-                    placeholder="Precio cuando hay mucha disponibilidad"
-                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-4 py-3 text-slate-700 focus:outline-none focus:ring-2 focus:ring-orange-500"
-                  />
-                </div>
-                
-                <div>
-                  <label className="block text-sm font-medium text-slate-700 mb-2">
-                    Precio Máximo *
-                  </label>
-                  <input
-                    type="number"
-                    value={form.precio_maximo}
-                    onChange={(e) => setForm({...form, precio_maximo: e.target.value})}
-                    placeholder="Precio cuando hay poca disponibilidad"
-                    className="w-full bg-slate-50 border border-slate-300 rounded-xl px-4 py-3 text-slate-700 focus:outline-none focus:ring-2 focus:ring-orange-500"
-                  />
-                </div>
-                
+
                 <div className="bg-blue-50 border border-blue-200 rounded-xl p-4">
                   <p className="text-sm text-blue-800">
-                    <strong>💡 Cómo funciona:</strong> El sistema calculará automáticamente el precio entre el mínimo y máximo según la disponibilidad. Menos habitaciones disponibles = precio más alto.
+                    {esModoFijo ? (
+                      <>
+                        <strong>💡 Cómo funciona:</strong> esta habitación cobra
+                        siempre este precio, en el panel, en la página web y en
+                        WhatsApp.
+                      </>
+                    ) : (
+                      <>
+                        <strong>💡 Cómo funciona:</strong> con el hotel vacío se
+                        cobra el mínimo, y el precio sube hacia el máximo a
+                        medida que se ocupan habitaciones. Si querés un precio
+                        que no varíe, poné el mismo número en los dos.
+                      </>
+                    )}
                   </p>
                 </div>
               </div>

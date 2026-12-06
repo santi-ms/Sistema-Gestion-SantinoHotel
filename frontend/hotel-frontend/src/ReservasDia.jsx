@@ -756,6 +756,14 @@ export default function ReservasDia() {
                         <div className="flex items-center gap-2 mb-2">
                           <User className="w-4 h-4 text-slate-600" />
                           <span className="font-medium text-slate-800">{datos.nombre_huesped}</span>
+                          {datos.mascota && (
+                            <span
+                              title="Viaja con mascota"
+                              className="inline-flex items-center px-1.5 py-0.5 rounded text-xs bg-amber-100 text-amber-800"
+                            >
+                              🐾
+                            </span>
+                          )}
                         </div>
                         
                         <div className="space-y-1 text-sm text-slate-600">

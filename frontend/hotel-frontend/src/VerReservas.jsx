@@ -616,6 +616,16 @@ export default function VerReservas() {
                             <span className="text-sm text-slate-900">
                               {reserva.nombre_huesped || `Cliente ${reserva.cliente_id}`}
                             </span>
+                            {/* Se le cobra el extra desde siempre, pero el dato
+                                se tiraba y la mascota era sorpresa al llegar. */}
+                            {reserva.mascota && (
+                              <span
+                                title="Viaja con mascota"
+                                className="inline-flex items-center px-1.5 py-0.5 rounded text-xs bg-amber-100 text-amber-800"
+                              >
+                                🐾
+                              </span>
+                            )}
                           </div>
                         </td>
                         <td className="px-6 py-4">
