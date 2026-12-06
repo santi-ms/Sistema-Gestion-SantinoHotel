@@ -879,10 +879,19 @@ export default function VerReservas() {
                     ${reservaDetalle.total_estadia?.toLocaleString() || "0"}
                   </p>
                 </div>
+                {/* Dos datos distintos que antes venían en un solo campo:
+                    "Seña Recibida" se mostraba como si fuera una forma de
+                    pagar, al lado de "efectivo". */}
                 <div>
-                  <p className="text-sm text-green-700 font-medium mb-1">Forma de Pago</p>
+                  <p className="text-sm text-green-700 font-medium mb-1">Estado del cobro</p>
+                  <p className="text-lg font-semibold text-green-800">
+                    {reservaDetalle.estado_pago || "Sin registrar"}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-sm text-green-700 font-medium mb-1">Cómo pagó</p>
                   <p className="text-lg font-semibold text-green-800 capitalize">
-                    {reservaDetalle.forma_pago || "No especificado"}
+                    {reservaDetalle.medio_pago || "No especificado"}
                   </p>
                 </div>
               </div>

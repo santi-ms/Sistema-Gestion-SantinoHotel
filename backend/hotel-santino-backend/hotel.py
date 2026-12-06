@@ -6,7 +6,7 @@ from fastapi import Request, UploadFile, File
 from app.services.receipt_service import scan_receipt, MAX_IMAGE_BYTES, IMAGE_TYPES
 from fastapi.encoders import jsonable_encoder
 from sqlmodel import SQLModel, Field, Session, select, create_engine, text
-from sqlalchemy import func, Column, DateTime
+from sqlalchemy import func, Column, DateTime, event
 from passlib.context import CryptContext
 from jose import JWTError, jwt
 from datetime import datetime, timedelta, timezone
@@ -139,20 +139,89 @@ ESTADOS_SOLO_SEÑA = {"Seña Recibida", "PAGADO_SEÑA"}
 ESTADOS_COBRO_COMPLETO = {"Pagado Completo"}
 
 
+_ESTADOS_NO_METODO = {
+    "Seña Recibida", "Seña Pendiente", "Pagado Completo", "Cancelado",
+    "Seña Pendiente Verificación",
+    "PENDIENTE_SEÑA", "PAGADO_SEÑA",
+    # Lo escribía el cierre de estadías anterior, pisando el medio de pago real.
+    "Checkout Automático", "checkout_manual",
+}
+
+
+# Los cuatro estados en que puede estar el cobro de una reserva. Son pocos a
+# propósito: cada variante histórica de `forma_pago` cae en uno de estos.
+PAGO_PENDIENTE = "Pendiente"
+PAGO_SEÑA = "Seña recibida"
+PAGO_COMPLETO = "Pagado"
+PAGO_SIN_REGISTRAR = "Sin registrar"
+
+# Medios de pago de verdad. Lo que no está acá y no es un estado conocido se
+# trata igual que un medio, para no perder un medio nuevo que alguien cargue.
+_ESTADOS_CONOCIDOS = (
+    ESTADOS_SIN_COBRO | ESTADOS_SOLO_SEÑA | ESTADOS_COBRO_COMPLETO | _ESTADOS_NO_METODO
+    | {"Pendiente - Reserva Web", "pendiente"}
+)
+
+
+def derivar_estado_de_pago(forma_pago: Optional[str]) -> str:
+    """Traduce el `forma_pago` histórico al estado de cobro que representa.
+
+    Reproduce exactamente lo que `monto_cobrado_de_reserva` venía deduciendo,
+    para que separar los campos no mueva ni un peso de los informes:
+
+      - vacío                       -> sin registrar (cuenta la seña)
+      - un estado de "no cobrado"   -> pendiente     (cuenta cero)
+      - un estado de seña           -> seña recibida (cuenta la seña)
+      - cualquier otra cosa         -> pagado        (cuenta el total)
+
+    Esa última rama incluye los medios de pago: cargar "efectivo" siempre
+    significó que la reserva estaba paga.
+    """
+    valor = (forma_pago or "").strip()
+    if not valor:
+        return PAGO_SIN_REGISTRAR
+    if valor in ESTADOS_SIN_COBRO or valor in {"Pendiente - Reserva Web", "pendiente"}:
+        return PAGO_PENDIENTE
+    if valor in ESTADOS_SOLO_SEÑA:
+        return PAGO_SEÑA
+    return PAGO_COMPLETO
+
+
+def estado_de_pago_de(reserva) -> str:
+    """En qué estado está el cobro. Prefiere la columna nueva y, si todavía no
+    está cargada, lo deduce del campo viejo."""
+    guardado = (getattr(reserva, "estado_pago", None) or "").strip()
+    if guardado:
+        return guardado
+    return derivar_estado_de_pago(getattr(reserva, "forma_pago", None))
+
+
+def medio_de_pago_de(reserva) -> Optional[str]:
+    """Cómo pagó: efectivo, transferencia, etc. None si lo que hay guardado es
+    un estado y no un medio.
+
+    Es la mitad que el gráfico de formas de pago necesita. Antes mezclaba las
+    dos y mostraba "Seña Pendiente" como si fuera una manera de pagar.
+    """
+    valor = (getattr(reserva, "forma_pago", None) or "").strip()
+    if not valor or valor in _ESTADOS_CONOCIDOS:
+        return None
+    return valor
+
+
 def monto_cobrado_de_reserva(reserva) -> float:
     """Cuánta plata de esta reserva entró efectivamente.
 
-    Se deduce de `forma_pago`, que guarda dos cosas distintas: a veces el medio
-    de pago real ("efectivo") y a veces el estado del cobro ("Seña Recibida").
-    Esa mezcla es deuda conocida; mientras exista, este es el criterio:
+    Mira el estado del cobro, que ahora vive en su propio campo en vez de
+    deducirse de `forma_pago`:
 
-      - Estado que dice que no entró nada  -> 0
-      - Estado que dice que entró la seña  -> la seña
-      - "Pagado Completo" o un medio de pago real -> el total
-      - Vacío o desconocido -> la seña (lo único que consta que entró)
+      - Pendiente      -> 0
+      - Seña recibida  -> la seña
+      - Pagado         -> el total
+      - Sin registrar  -> la seña, que es lo único que consta que entró
 
-    Cuando la forma de pago es un medio real se asume cobro completo: así es
-    como el panel carga una reserva ya saldada.
+    Cargar un medio de pago real ("efectivo") cuenta como pagado: así es como
+    el panel registra una reserva ya saldada.
     """
     total = reserva.total_estadia or 0
     seña = reserva.seña or 0
@@ -160,16 +229,14 @@ def monto_cobrado_de_reserva(reserva) -> float:
     if (reserva.estado or "").strip().lower() == "cancelada":
         return 0.0
 
-    estado_pago = (reserva.forma_pago or "").strip()
+    estado = estado_de_pago_de(reserva)
 
-    if estado_pago in ESTADOS_SIN_COBRO:
+    if estado == PAGO_PENDIENTE:
         return 0.0
-    if estado_pago in ESTADOS_SOLO_SEÑA:
-        return float(min(seña, total))
-    if estado_pago in ESTADOS_COBRO_COMPLETO or estado_pago:
+    if estado == PAGO_COMPLETO:
         return float(total)
 
-    # Sin dato: lo único que consta es la seña.
+    # Seña recibida o sin registrar: lo único que consta es la seña.
     return float(min(seña, total))
 
 
@@ -337,13 +404,35 @@ class Reserva(SQLModel, table=True):
     fecha_checkout: datetime = Field(sa_column=columna_fecha())
     seña: float
     total_estadia: float
+    # `forma_pago` guarda históricamente DOS cosas distintas: a veces el medio
+    # ("efectivo", "transferencia") y a veces el estado ("Seña Recibida").
+    # `estado_pago` separa la segunda. No se toca `forma_pago` para no perder
+    # datos: los lectores usan las funciones de más abajo.
     forma_pago: str
+    estado_pago: Optional[str] = None
     nombre_huesped: Optional[str] = None
     origen: Optional[str] = None  # "whatsapp", "web", "gestion", etc.
     estado: str = "activa"  # "activa", "completada", "cancelada"
     # Se cobra un extra por mascota desde siempre, pero el dato se tiraba: la
     # reserva llegaba sin ninguna señal de que venía un perro.
     mascota: bool = False
+
+@event.listens_for(Reserva, "before_insert")
+@event.listens_for(Reserva, "before_update")
+def _mantener_estado_de_pago(mapper, connection, reserva):
+    """Mantiene `estado_pago` al día en cada alta y cada edición.
+
+    Se hace con un disparador y no en cada endpoint porque hay más de diez
+    lugares que escriben `forma_pago` —el panel, la web, el bot, la
+    confirmación de seña, el cierre de estadías— y alcanzaba con olvidarse de
+    uno para que el estado quedara viejo y los informes mintieran. Acá no se
+    puede olvidar ninguno.
+
+    Hoy el estado se deriva del campo viejo. El día que el panel cargue el
+    medio y el estado por separado, este disparador sale.
+    """
+    reserva.estado_pago = derivar_estado_de_pago(reserva.forma_pago)
+
 
 class Pedido(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
@@ -807,6 +896,37 @@ CLAVE_LISTA_PRECIOS = "lista_precios_aplicada"
 VERSION_LISTA_PRECIOS = "2026-12-capacidad"
 
 
+def completar_estado_de_pago():
+    """Carga `estado_pago` en las reservas viejas, que lo tienen vacío.
+
+    El disparador lo mantiene al día de acá en más, pero sólo corre cuando
+    algo se escribe: las reservas que ya estaban quedarían sin el dato.
+    Deriva el mismo valor que `estado_de_pago_de` deduciría, así que no
+    cambia ningún número; sólo lo deja guardado y consultable.
+    """
+    try:
+        with Session(engine) as db:
+            pendientes = db.exec(
+                select(Reserva).where(
+                    (Reserva.estado_pago == None) | (Reserva.estado_pago == "")  # noqa: E711
+                )
+            ).all()
+            if not pendientes:
+                return {"completadas": 0}
+
+            for reserva in pendientes:
+                reserva.estado_pago = derivar_estado_de_pago(reserva.forma_pago)
+                db.add(reserva)
+            db.commit()
+
+            print(f"✅ [Pagos] Estado de cobro completado en {len(pendientes)} reservas")
+            return {"completadas": len(pendientes)}
+    except Exception as e:
+        # Nunca debe impedir que la app arranque.
+        print(f"⚠️ [Pagos] No se pudo completar el estado de cobro: {e}")
+        return {"completadas": 0, "error": str(e)}
+
+
 def aplicar_lista_de_precios():
     """Carga la lista de precios por capacidad. Corre una sola vez.
 
@@ -882,6 +1002,7 @@ def crear_tablas():
     sincronizar_columnas_faltantes()
     migrar_fechas_a_timestamptz()
     aplicar_lista_de_precios()
+    completar_estado_de_pago()
 
     # Bootstrap de usuarios vía variables de entorno (útil cuando no hay acceso a shell).
     # Si el email no existe, lo crea. Si existe, no toca nada.
@@ -1818,8 +1939,29 @@ def descontar_stock_de_pedido(items: List[ItemPedido], db: Session, pedido_id: O
     return sincronizar_stock_de_pedido(items, db, pedido_id)
 
 
+def validar_items_de_pedido(items):
+    """El monto lo calcula el servidor, pero cantidad y precio los manda el
+    cliente. Un precio negativo restaba de la caja del día sin que nada lo
+    frenara."""
+    if not items:
+        raise HTTPException(status_code=400, detail="El pedido no tiene items")
+
+    for item in items:
+        if item.cantidad <= 0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"La cantidad de '{item.descripcion}' debe ser mayor a cero",
+            )
+        if item.precio < 0:
+            raise HTTPException(
+                status_code=400,
+                detail=f"El precio de '{item.descripcion}' no puede ser negativo",
+            )
+
+
 @app.post("/pedidos")
 def registrar_pedido_con_items(pedido: PedidoConItems, db: Session = Depends(obtener_db), token: dict = Depends(verificar_token)):
+    validar_items_de_pedido(pedido.items)
     monto_total = sum(item.cantidad * item.precio for item in pedido.items)
     items_json = json.dumps([item.dict() for item in pedido.items])
 
@@ -2026,6 +2168,7 @@ def actualizar_pedido_con_items(
     if not pedido:
         raise HTTPException(status_code=404, detail="Pedido no encontrado")
 
+    validar_items_de_pedido(datos.items)
     monto_total = sum(item.cantidad * item.precio for item in datos.items)
     items_json = json.dumps([item.dict() for item in datos.items])
 
@@ -2874,6 +3017,21 @@ def obtener_todo_el_historial(
 # ─────────── ENDPOINTS DE RESERVAS ───────────
 @app.post("/reservas")
 def crear_reserva_simple(data: ReservaEntrada, db: Session = Depends(obtener_db), token: dict = Depends(verificar_token)):
+    # Los endpoints del bot validaban esto desde siempre; el del panel no. Una
+    # reserva con la salida antes de la entrada deja una estadía de noches
+    # negativas que después ensucia ocupación y análisis.
+    if data.fecha_checkout <= data.fecha_checkin:
+        raise HTTPException(
+            status_code=400,
+            detail="La fecha de salida debe ser posterior a la de entrada",
+        )
+
+    if data.precio < 0:
+        raise HTTPException(status_code=400, detail="El precio no puede ser negativo")
+
+    if data.seña < 0:
+        raise HTTPException(status_code=400, detail="La seña no puede ser negativa")
+
     # ✅ VALIDAR DISPONIBILIDAD DE LA HABITACIÓN ANTES DE CREAR LA RESERVA
     reservas_solapadas = db.exec(
         select(Reserva).where(
@@ -3064,7 +3222,11 @@ def obtener_todas_las_reservas(db: Session = Depends(obtener_db), token: dict = 
             "nombre_huesped": reserva.nombre_huesped,
             "origen": reserva.origen,
             "estado": reserva.estado,
-            "mascota": bool(reserva.mascota)
+            "mascota": bool(reserva.mascota),
+            # Separados: cómo pagó y si pagó. Antes venían mezclados en
+            # `forma_pago`, que se sigue mandando por compatibilidad.
+            "medio_pago": medio_de_pago_de(reserva),
+            "estado_pago": estado_de_pago_de(reserva)
         }
         
         # Obtener celular del cliente si existe
@@ -3119,7 +3281,11 @@ def obtener_reservas_por_dia(fecha: str, db: Session = Depends(obtener_db), toke
             "nombre_huesped": reserva.nombre_huesped,
             "origen": reserva.origen,
             "estado": reserva.estado,
-            "mascota": bool(reserva.mascota)
+            "mascota": bool(reserva.mascota),
+            # Separados: cómo pagó y si pagó. Antes venían mezclados en
+            # `forma_pago`, que se sigue mandando por compatibilidad.
+            "medio_pago": medio_de_pago_de(reserva),
+            "estado_pago": estado_de_pago_de(reserva)
         }
         
         # Obtener datos del cliente si existe
@@ -3159,7 +3325,15 @@ def actualizar_reserva_completa(
     habitacion_id_final = data.habitacion_id if data.habitacion_id is not None else reserva.habitacion_id
     fecha_checkin_final = data.fecha_checkin if data.fecha_checkin is not None else reserva.fecha_checkin
     fecha_checkout_final = data.fecha_checkout if data.fecha_checkout is not None else reserva.fecha_checkout
-    
+
+    # Editar una reserva podía dejar la salida antes de la entrada: el alta no
+    # lo validaba y la edición tampoco.
+    if fecha_checkout_final <= fecha_checkin_final:
+        raise HTTPException(
+            status_code=400,
+            detail="La fecha de salida debe ser posterior a la de entrada",
+        )
+
     # ✅ VALIDAR DISPONIBILIDAD si cambió habitación o fechas (excluyendo la reserva actual)
     reservas_solapadas = db.exec(
         select(Reserva).where(
@@ -4887,15 +5061,6 @@ def resumen_del_dia(fecha: str, db: Session = Depends(obtener_db), token: dict =
 # Estados internos que se guardan en Reserva.forma_pago pero NO son métodos
 # de pago reales (vienen del flow del bot o del UI de seña). En analytics
 # los mostramos agrupados como "No especificado" para no ensuciar la torta.
-_ESTADOS_NO_METODO = {
-    "Seña Recibida", "Seña Pendiente", "Pagado Completo", "Cancelado",
-    "Seña Pendiente Verificación",
-    "PENDIENTE_SEÑA", "PAGADO_SEÑA",
-    # Lo escribía el cierre de estadías anterior, pisando el medio de pago real.
-    "Checkout Automático", "checkout_manual",
-}
-
-
 def _normalizar_forma_pago(forma):
     """Devuelve la forma de pago lista para mostrar. Si está vacía o es
     un estado interno (no un método real), retorna 'No especificado'."""
@@ -5168,7 +5333,9 @@ def analisis_formas_pago(db: Session = Depends(obtener_db), token: dict = Depend
     formas_pago = defaultdict(lambda: {"cantidad": 0, "monto": 0})
 
     for reserva in reservas:
-        forma = _normalizar_forma_pago(reserva.forma_pago)
+        # El medio, no el estado: antes "Seña Pendiente" aparecía en el
+        # gráfico como si fuera una manera de pagar.
+        forma = medio_de_pago_de(reserva) or "No especificado"
         formas_pago[forma]["cantidad"] += 1
         formas_pago[forma]["monto"] += reserva.total_estadia
 
